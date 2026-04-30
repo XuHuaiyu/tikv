@@ -345,7 +345,7 @@ impl PessimisticLockPair for (Key, PessimisticLock) {
 mod tests {
     use std::sync::Mutex;
 
-    use tikv_util::defer;
+    use tikv_util::{defer, memory::HeapSize};
     use txn_types::LastChange;
 
     use super::*;
@@ -708,5 +708,47 @@ mod tests {
             assert_eq!(locks, expected_locks);
             assert_eq!(has_more, expected_has_more);
         }
+    }
+
+    #[test]
+    fn test_scan_locks_clone_payload_is_not_accounted() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        INSTANCE_MEM_SIZE.set(0);
+        defer!(INSTANCE_MEM_SIZE.set(0));
+
+        let make_bytes = |seed: u8, len: usize| vec![seed; len];
+        let make_lock = |primary: Vec<u8>| PessimisticLock {
+            primary: primary.into_boxed_slice(),
+            start_ts: 10.into(),
+            ttl: 1000,
+            for_update_ts: 10.into(),
+            min_commit_ts: 20.into(),
+            last_change: LastChange::make_exist(5.into(), 2),
+            is_locked_with_conflict: false,
+        };
+
+        let mut locks = PeerPessimisticLocks::default();
+        let mut pairs = Vec::new();
+        for i in 0..64u8 {
+            let key = Key::from_raw(&make_bytes(i, 2048));
+            let lock = make_lock(make_bytes(i.wrapping_add(1), 4096));
+            pairs.push((key, lock));
+        }
+        locks.insert(pairs, usize::MAX, usize::MAX).unwrap();
+
+        let accounted_before = INSTANCE_MEM_SIZE.get() as usize;
+        assert_eq!(accounted_before, locks.memory_size);
+
+        let (scanned, has_more) = locks.scan_locks(None, None, |_, _| true, 0);
+        assert!(!has_more);
+        assert_eq!(scanned.len(), 64);
+
+        let cloned_payload: usize = scanned
+            .iter()
+            .map(|(key, lock)| key.as_encoded().len() + lock.approximate_heap_size())
+            .sum();
+        assert!(cloned_payload >= 64 * (2048 + 4096));
+        assert_eq!(INSTANCE_MEM_SIZE.get() as usize, accounted_before);
+        assert_eq!(locks.memory_size, accounted_before);
     }
 }

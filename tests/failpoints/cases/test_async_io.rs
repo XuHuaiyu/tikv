@@ -64,6 +64,9 @@ fn test_async_io_apply_without_leader_persist() {
 
     cluster.must_transfer_leader(region.get_id(), peer_1);
     cluster.must_put(b"k1", b"v1");
+    let persisted_before = cluster
+        .raft_local_state(region.get_id(), 1)
+        .get_last_index();
 
     let raft_before_save_on_store_1_fp = "raft_before_persist_on_store_1";
     // Skip persisting to simulate raft log persist lag but not block node restart.
@@ -79,6 +82,13 @@ fn test_async_io_apply_without_leader_persist() {
     for i in 1..=3 {
         must_get_equal(&cluster.get_engine(i), b"k9", b"v1");
     }
+    let persisted_during_pause = cluster
+        .raft_local_state(region.get_id(), 1)
+        .get_last_index();
+    assert_eq!(
+        persisted_during_pause, persisted_before,
+        "raft-engine persisted index should stay stalled while local kv is already visible"
+    );
 
     cluster.stop_node(1);
     fail::remove(raft_before_save_on_store_1_fp);
@@ -91,6 +101,13 @@ fn test_async_io_apply_without_leader_persist() {
     for i in 1..=3 {
         must_get_equal(&cluster.get_engine(i), b"k1", b"v2");
     }
+    let persisted_after_recovery = cluster
+        .raft_local_state(region.get_id(), 1)
+        .get_last_index();
+    assert!(
+        persisted_after_recovery > persisted_before,
+        "store 1 should eventually persist past the stalled index after restart"
+    );
 }
 
 #[test]
