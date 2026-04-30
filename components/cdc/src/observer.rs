@@ -209,7 +209,10 @@ mod tests {
     use std::time::Duration;
 
     use engine_rocks::RocksEngine;
-    use kvproto::metapb::Region;
+    use kvproto::{
+        metapb::Region,
+        raft_cmdpb::{CmdType, PutRequest, RaftCmdRequest, RaftCmdResponse, Request},
+    };
     use raftstore::coprocessor::RoleChange;
     use tikv::storage::kv::TestEngineBuilder;
     use tikv_util::{store::new_peer, worker::dummy_scheduler};
@@ -217,6 +220,21 @@ mod tests {
 
     use super::*;
     use crate::CdcTxnExtraScheduler;
+
+    fn put_cmd(key: Vec<u8>, value: Vec<u8>) -> Cmd {
+        let mut put = PutRequest::default();
+        put.key = key;
+        put.value = value;
+
+        let mut request = Request::default();
+        request.set_cmd_type(CmdType::Put);
+        request.set_put(put);
+
+        let mut raft_cmd = RaftCmdRequest::default();
+        raft_cmd.set_requests(vec![request].into());
+
+        Cmd::new(0, 0, raft_cmd, RaftCmdResponse::default())
+    }
 
     #[test]
     fn test_register_and_deregister() {
@@ -400,5 +418,38 @@ mod tests {
 
         let err = task_rx.recv_timeout(Duration::from_millis(10)).unwrap_err();
         assert_eq!(err, std::sync::mpsc::RecvTimeoutError::Timeout);
+    }
+
+    #[test]
+    fn test_multibatch_backlog_can_exceed_quota_capacity() {
+        let memory_quota = Arc::new(MemoryQuota::new(1));
+        let (scheduler, _rx) = dummy_scheduler();
+        let observer = CdcObserver::new(scheduler, memory_quota.clone());
+        let observe_info = CmdObserveInfo::from_handle(
+            ObserveHandle::new(),
+            ObserveHandle::new(),
+            ObserveHandle::new(),
+        );
+        let engine = TestEngineBuilder::new().build().unwrap().get_rocksdb();
+
+        let mut expected = 0;
+        for i in 0..3 {
+            let mut cb = CmdBatch::new(&observe_info, 0);
+            cb.push(
+                &observe_info,
+                0,
+                put_cmd(format!("cdc-backlog-key-{i}").into_bytes(), vec![b'x'; 128]),
+            );
+            expected += cb.size();
+            <CdcObserver as CmdObserver<RocksEngine>>::on_flush_applied_cmd_batch(
+                &observer,
+                cb.level,
+                &mut vec![cb],
+                &engine,
+            );
+        }
+
+        assert_eq!(memory_quota.in_use(), expected);
+        assert!(memory_quota.in_use() > memory_quota.capacity());
     }
 }

@@ -683,6 +683,37 @@ mod test {
         assert_eq!(r.resolve(ts(57)), ts(57));
     }
 
+    #[test]
+    fn test_phase_one_future_locks_grow_without_backpressure() {
+        let mut resolver = TwoPhaseResolver::new(
+            42,
+            Some(TimeStamp::new(42)),
+            Arc::new(TxnStatusCache::new_for_test()),
+        );
+
+        for i in 0..256u64 {
+            resolver
+                .track_lock(
+                    TimeStamp::new(i + 100),
+                    format!("phase-one-lock-{i}").into_bytes(),
+                    0,
+                )
+                .unwrap();
+        }
+
+        assert_eq!(resolver.future_locks.len(), 256);
+        assert!(resolver.sample_far_lock().is_none());
+        assert_eq!(resolver.resolve(TimeStamp::new(1000)), TimeStamp::new(42));
+
+        resolver.phase_one_done();
+
+        assert!(resolver.future_locks.is_empty());
+        let (far_lock_ts, far_lock) = resolver.sample_far_lock().unwrap();
+        assert_eq!(far_lock_ts, TimeStamp::new(100));
+        assert_eq!(far_lock.lock_count, 1);
+        assert_eq!(resolver.resolve(TimeStamp::new(1000)), TimeStamp::new(100));
+    }
+
     fn region(id: u64, version: u64, conf_version: u64) -> Region {
         let mut r = Region::new();
         let mut e = RegionEpoch::new();

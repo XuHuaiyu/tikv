@@ -636,7 +636,7 @@ impl Resolver {
 
 #[cfg(test)]
 mod tests {
-    use std::time::SystemTime;
+    use std::time::{Duration, SystemTime};
 
     use txn_types::Key;
 
@@ -750,6 +750,139 @@ mod tests {
         assert_eq!(memory_quota.in_use(), 1024 - 5 * lock_size - remain);
         drop(resolver);
         assert_eq!(memory_quota.in_use(), 0);
+    }
+
+    #[test]
+    fn test_large_txn_tracking_bypasses_memory_quota() {
+        let memory_quota = Arc::new(MemoryQuota::new(1));
+        let txn_status_cache = Arc::new(TxnStatusCache::new_for_test());
+        let mut resolver = Resolver::new(1, memory_quota.clone(), txn_status_cache);
+
+        assert!(resolver.track_lock(1.into(), vec![0; 16], None, 0).is_err());
+        assert_eq!(memory_quota.in_use(), 0);
+
+        for i in 0..64u64 {
+            let start_ts = TimeStamp::new(i + 1);
+            let key = format!("large-txn-key-{i}").into_bytes();
+            resolver.track_lock(start_ts, key, None, 1).unwrap();
+        }
+
+        assert_eq!(memory_quota.in_use(), 0);
+        assert_eq!(resolver.num_transactions(), 64);
+        assert_eq!(resolver.large_txns.len(), 64);
+        assert_eq!(resolver.large_txn_key_representative.len(), 64);
+        let retained_bytes = resolver
+            .large_txn_key_representative
+            .keys()
+            .map(|k| k.len())
+            .sum::<usize>()
+            + resolver
+                .large_txns
+                .values()
+                .map(|txn| txn.sample_lock.as_ref().map_or(0, |k| k.len()))
+                .sum::<usize>();
+        assert!(retained_bytes > 0);
+    }
+
+    #[test]
+    fn test_committed_large_txn_remains_tracked_until_untrack() {
+        let memory_quota = Arc::new(MemoryQuota::new(std::usize::MAX));
+        let txn_status_cache = Arc::new(TxnStatusCache::new(100));
+        let mut resolver = Resolver::new(1, memory_quota, txn_status_cache.clone());
+        let key = b"large-txn-representative".to_vec();
+
+        resolver.track_lock(1.into(), key.clone(), None, 1).unwrap();
+        assert_eq!(resolver.num_transactions(), 1);
+        assert_eq!(resolver.large_txns.len(), 1);
+        assert_eq!(resolver.large_txn_key_representative.len(), 1);
+
+        txn_status_cache.upsert(
+            1.into(),
+            TxnState::Committed {
+                commit_ts: 10.into(),
+            },
+            SystemTime::now(),
+        );
+
+        assert_eq!(
+            resolver.resolve(20.into(), None, TsSource::PdTso),
+            20.into()
+        );
+        assert_eq!(resolver.num_transactions(), 1);
+        assert_eq!(resolver.large_txns.len(), 1);
+        assert_eq!(resolver.large_txn_key_representative.len(), 1);
+
+        resolver.untrack_lock(&key, None);
+        assert_eq!(resolver.num_transactions(), 0);
+        assert_eq!(resolver.large_txns.len(), 0);
+        assert_eq!(resolver.large_txn_key_representative.len(), 0);
+    }
+
+    #[test]
+    fn test_committed_large_txn_becomes_blocker_again_after_cache_miss() {
+        assert_finished_large_txn_becomes_blocker_again_after_cache_miss(TxnState::Committed {
+            commit_ts: 10.into(),
+        });
+    }
+
+    #[test]
+    fn test_rolled_back_large_txn_becomes_blocker_again_after_cache_miss() {
+        assert_finished_large_txn_becomes_blocker_again_after_cache_miss(TxnState::RolledBack);
+    }
+
+    fn assert_finished_large_txn_becomes_blocker_again_after_cache_miss(state: TxnState) {
+        let memory_quota = Arc::new(MemoryQuota::new(std::usize::MAX));
+        let txn_status_cache = Arc::new(TxnStatusCache::with_slots_and_time_limit(
+            1,
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+            1,
+        ));
+        let mut resolver = Resolver::new(1, memory_quota, txn_status_cache.clone());
+        let key = b"large-txn-retained".to_vec();
+
+        resolver.track_lock(1.into(), key.clone(), None, 1).unwrap();
+        txn_status_cache.upsert(
+            1.into(),
+            TxnState::Ongoing {
+                min_commit_ts: 5.into(),
+            },
+            SystemTime::now(),
+        );
+        assert_eq!(resolver.resolve(20.into(), None, TsSource::PdTso), 4.into());
+
+        txn_status_cache.upsert(1.into(), state, SystemTime::now());
+        assert_eq!(
+            resolver.resolve(20.into(), None, TsSource::PdTso),
+            20.into()
+        );
+        assert_eq!(resolver.num_transactions(), 1);
+        assert_eq!(resolver.large_txns.len(), 1);
+        assert_eq!(resolver.large_txn_key_representative.len(), 1);
+
+        txn_status_cache.remove_large_txn(1.into());
+        txn_status_cache.insert_committed(2.into(), 3.into(), SystemTime::now());
+        assert!(txn_status_cache.get(1.into()).is_none());
+
+        let oldest_txn = resolver.oldest_transaction().unwrap();
+        assert_eq!(oldest_txn.0, TimeStamp::zero());
+        assert_eq!(oldest_txn.1.lock_count, 1);
+        assert_eq!(
+            resolver.resolve(20.into(), None, TsSource::PdTso),
+            20.into()
+        );
+        let last_attempt = resolver.take_last_attempt().unwrap();
+        assert!(!last_attempt.success);
+        assert_eq!(last_attempt.ts, TimeStamp::zero());
+        match last_attempt.reason {
+            TsSource::Lock(txn_locks) => assert_eq!(txn_locks.lock_count, 1),
+            _ => panic!("expected a lock-based blocked resolve attempt"),
+        }
+
+        resolver.untrack_lock(&key, None);
+        assert_eq!(resolver.num_transactions(), 0);
+        assert_eq!(resolver.large_txns.len(), 0);
+        assert_eq!(resolver.large_txn_key_representative.len(), 0);
     }
 
     #[test]
